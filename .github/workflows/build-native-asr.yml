@@ -19,10 +19,15 @@ jobs:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Setup Android NDK
+      - name: Setup Android SDK
         uses: android-actions/setup-android@v3
         with:
-          packages: 'ndk;28.0.13004108'
+          packages: 'platform-tools'
+
+      - name: Install Android NDK
+        run: |
+          sdkmanager --install "ndk;28.0.13004108"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.0.13004108" >> $GITHUB_ENV
 
       - name: Setup Rust (aarch64-linux-android)
         uses: dtolnay/rust-toolchain@stable
@@ -44,8 +49,6 @@ jobs:
           key: asr-arm64-${{ hashFiles('call_screener/native_asr/Cargo.toml') }}
 
       - name: Build libasr_engine.so (arm64-v8a only)
-        env:
-          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.0.13004108
         working-directory: call_screener/native_asr
         run: |
           mkdir -p out/arm64-v8a
