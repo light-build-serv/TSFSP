@@ -1,0 +1,60 @@
+name: Build Native ASR (.so arm64-v8a)
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'call_screener/native_asr/**'
+      - '.github/workflows/build-native-asr.yml'
+
+jobs:
+  build-native:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: 'temurin'
+
+      - name: Setup Android NDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'ndk;28.0.13004108'
+
+      - name: Setup Rust (aarch64-linux-android)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Install CMake, Ninja, cargo-ndk
+        run: |
+          sudo apt-get update && sudo apt-get install -y cmake ninja-build
+          cargo install cargo-ndk
+
+      - name: Cache Cargo
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            call_screener/native_asr/target
+          key: asr-arm64-${{ hashFiles('call_screener/native_asr/Cargo.toml') }}
+
+      - name: Build libasr_engine.so (arm64-v8a only)
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_HOME }}/ndk/28.0.13004108
+        working-directory: call_screener/native_asr
+        run: |
+          mkdir -p out/arm64-v8a
+          cargo ndk -t arm64-v8a -p 31 -o out build --release
+          cp "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" out/arm64-v8a/
+          ls -lh out/arm64-v8a/
+
+      - name: Upload Native ASR .so Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: asr-jniLibs-arm64-v8a
+          path: call_screener/native_asr/out/arm64-v8a/*.so
