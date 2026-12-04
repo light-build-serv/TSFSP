@@ -11,7 +11,7 @@ use jni::sys::{jboolean, jint, JNI_FALSE, JNI_TRUE};
 use jni::{JNIEnv, JavaVM};
 use once_cell::sync::Lazy;
 use transcribe_cpp::{
-    CancelToken, CommitPolicy, Error, Model, ParakeetStreamOptions, RunOptions, Session,
+    CancelToken, CommitPolicy, Error, ExtSlot, Model, ParakeetStreamOptions, RunOptions, Session,
     SessionOptions, Stream, StreamExtension, StreamOptions, Task,
 };
 
@@ -36,6 +36,7 @@ struct LoadedEngine {
     arch: String,
     variant: String,
     supports_streaming: bool,
+    use_parakeet_ext: bool,
 }
 
 static ENGINE: Lazy<Mutex<Option<Arc<LoadedEngine>>>> = Lazy::new(|| Mutex::new(None));
@@ -197,6 +198,10 @@ pub extern "system" fn Java_com_antigravity_callscreener_asr_AsrEngine_nativeLoa
         .map(|c| c.languages.as_slice())
         .unwrap_or(&[]);
     let supports_streaming = caps.as_ref().map(|c| c.supports_streaming).unwrap_or(false);
+    let use_parakeet_ext = model.accepts_ext(
+        ExtSlot::Stream,
+        transcribe_cpp::sys::TRANSCRIBE_EXT_KIND_PARAKEET_STREAM,
+    );
     let language = resolve_language(&req_norm, supported_langs);
     let arch = model.arch();
     let variant = model.variant();
@@ -226,6 +231,7 @@ pub extern "system" fn Java_com_antigravity_callscreener_asr_AsrEngine_nativeLoa
         arch,
         variant,
         supports_streaming,
+        use_parakeet_ext,
     }));
     env.new_string(summary).unwrap()
 }
@@ -328,23 +334,21 @@ fn emit_callback(jenv: &mut JNIEnv, cb: &GlobalRef, method: &str, text: &str) {
     if text.is_empty() {
         return;
     }
-    let _ = jenv.with_local_frame(8, |env| {
-        if let Ok(jtxt) = env.new_string(text) {
-            let _ = env.call_method(
-                cb,
-                method,
-                "(Ljava/lang/String;)V",
-                &[(&jtxt).into()],
-            );
-            let _ = env.exception_clear();
-        }
-        Ok::<(), jni::errors::Error>(())
-    });
+    if let Ok(jtxt) = jenv.new_string(text) {
+        let _ = jenv.call_method(
+            cb,
+            method,
+            "(Ljava/lang/String;)V",
+            &[(&jtxt).into()],
+        );
+        let _ = jenv.exception_clear();
+        let _ = jenv.delete_local_ref(jtxt);
+    }
 }
 
 fn open_stream<'s>(
     session: &'s mut Session,
-    arch: &str,
+    use_parakeet_ext: bool,
     lang: &Option<String>,
 ) -> Result<Stream<'s>, Error> {
     let run_opts = RunOptions {
@@ -352,40 +356,18 @@ fn open_stream<'s>(
         task: Task::Transcribe,
         ..Default::default()
     };
-    if arch == "parakeet" {
-        let stream_opts = StreamOptions {
-            commit_policy: CommitPolicy::Auto,
-            stable_prefix_agreement_n: 0,
-            family: Some(StreamExtension::ParakeetStream(ParakeetStreamOptions {
+    let stream_opts = StreamOptions {
+        commit_policy: CommitPolicy::Auto,
+        stable_prefix_agreement_n: 0,
+        family: if use_parakeet_ext {
+            Some(StreamExtension::ParakeetStream(ParakeetStreamOptions {
                 att_context_right: Some(3),
-            })),
-        };
-        match session.stream(&run_opts, &stream_opts) {
-            Ok(s) => return Ok(s),
-            Err(Error::InvalidArgument(_)) => {}
-            Err(Error::Unsupported(_)) if lang.is_some() => {
-                let fallback_run = RunOptions {
-                    language: None,
-                    task: Task::Transcribe,
-                    ..Default::default()
-                };
-                return session.stream(&fallback_run, &StreamOptions::default());
-            }
-            Err(e) => return Err(e),
-        }
-    }
-    match session.stream(&run_opts, &StreamOptions::default()) {
-        Ok(s) => Ok(s),
-        Err(Error::Unsupported(_)) if lang.is_some() => {
-            let fallback_run = RunOptions {
-                language: None,
-                task: Task::Transcribe,
-                ..Default::default()
-            };
-            session.stream(&fallback_run, &StreamOptions::default())
-        }
-        Err(e) => Err(e),
-    }
+            }))
+        } else {
+            None
+        },
+    };
+    session.stream(&run_opts, &stream_opts)
 }
 
 fn rms_of(samples: &[f32]) -> f32 {
@@ -399,7 +381,7 @@ fn run_streaming_worker(
     rx: &Receiver<Job>,
     alive: &AtomicBool,
     session: &mut Session,
-    arch: &str,
+    use_parakeet_ext: bool,
     lang: &Option<String>,
     jenv: &mut JNIEnv,
     cb_ref: &GlobalRef,
@@ -426,7 +408,7 @@ fn run_streaming_worker(
             }
         };
 
-        let mut stream = match open_stream(session, arch, lang) {
+        let mut stream = match open_stream(session, use_parakeet_ext, lang) {
             Ok(s) => s,
             Err(e) => {
                 emit_callback(jenv, cb_ref, "onPartial", &format!("[ASR stream err: {e}]"));
@@ -679,7 +661,7 @@ pub extern "system" fn Java_com_antigravity_callscreener_asr_AsrEngine_nativeSta
                     &rx,
                     &alive_w,
                     &mut session,
-                    &eng_w.arch,
+                    eng_w.use_parakeet_ext,
                     &eng_w.language,
                     &mut jenv,
                     &cb_ref,
